@@ -1,0 +1,41 @@
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.whl
+*.egg-info
+
+.venv
+.env
+.env.*
+.aws/
+.codex/
+.agents/
+
+# Controle de versão, caches e artefatos de desenvolvimento
+.git/
+.gitmodules
+.github/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+uv-cache/
+.uv-cache/
+
+# Logs e arquivos temporários
+*.log
+*.tmp
+*.swp
+*~
+*.orig
+*.rej
+
+# Models are supplied through the Kubernetes PVC/init container
+models/
+app/models/
+*.pt
+*.onnx
+*.engine

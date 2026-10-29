@@ -1,0 +1,60 @@
+x-detector-environment: &detector-environment
+  NVIDIA_VISIBLE_DEVICES: "1"
+  MODEL_VERSION: yolo26x-pose
+  # Formatos aceitos: engine (TensorRT) ou pt (PyTorch).
+  MODEL_FORMAT: engine
+  ENGINE_PRECISION: fp16
+  MODEL_URL: https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26x-pose.pt
+  MODELS_DIR: /app/models
+  BROKER_URI: amqp://guest:guest@10.10.50.148:30000
+  ZIPKIN_HOST: http://10.10.50.148:30200
+  CONFIDENCE_THRESHOLD: "0.40"
+  IOU: "0.60"
+  VISUALIZATION_ENABLED: "1"
+  VISUALIZATION_QUALITY: "80"
+  VISUALIZATION_MAX_WIDTH: "854"
+  MODEL_WARMUP_RUNS: "25"
+
+x-detector: &detector
+  image: is-person-detector:local
+  user: "0:0"
+  restart: unless-stopped
+  network_mode: host
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            device_ids: ["1"]
+            capabilities: [gpu]
+  volumes:
+    - ./models:/app/models
+
+services:
+  detector-camera-1:
+    <<: *detector
+    container_name: is-person-detector-camera-1
+    environment:
+      <<: *detector-environment
+      CAMERA_ID: "1"
+
+  detector-camera-2:
+    <<: *detector
+    container_name: is-person-detector-camera-2
+    environment:
+      <<: *detector-environment
+      CAMERA_ID: "2"
+
+  detector-camera-3:
+    <<: *detector
+    container_name: is-person-detector-camera-3
+    environment:
+      <<: *detector-environment
+      CAMERA_ID: "3"
+
+  detector-camera-4:
+    <<: *detector
+    container_name: is-person-detector-camera-4
+    environment:
+      <<: *detector-environment
+      CAMERA_ID: "4"

@@ -1,0 +1,259 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: is-person-detector-config
+data:
+  MODEL_VERSION: "yolo26x-pose"
+  # Use "engine" para TensorRT ou "pt" para executar o checkpoint PyTorch.
+  MODEL_FORMAT: "engine"
+  MODEL_URL: "https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26x-pose.pt"
+  # NMS mais conservador: remove detecções de pessoa muito sobrepostas.
+  CONFIDENCE_THRESHOLD: "0.35"
+  IOU: "0.45"
+  camera_ids: |
+    1
+    2
+    3
+    4
+    5
+    6
+    7
+    8
+    10
+
+---
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: is-person-detector
+spec:
+  clusterIP: None
+  selector:
+    app: is-person-detector
+
+---
+
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: is-person-detector
+spec:
+  serviceName: is-person-detector
+  # Um pod por câmera: cada réplica recebe uma câmera pelo ordinal do StatefulSet.
+  replicas: 9
+  podManagementPolicy: OrderedReady
+  selector:
+    matchLabels:
+      app: is-person-detector
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      partition: 0
+  template:
+    metadata:
+      annotations:
+        is-person-detector/model-version: "yolo26x-pose"
+        is-person-detector/model-format: "engine"
+      labels:
+        app: is-person-detector
+    spec:
+      schedulerName: hami-scheduler
+      nodeSelector:
+        gpu: "on"
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 20
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: prepare-model
+          image: 10.10.50.125:5000/is-person-detector:2.1.2-osnet-embedding
+          imagePullPolicy: Always
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              exec python /app/main.py --mode verify-model
+          env:
+            - name: MODEL_VERSION
+              valueFrom:
+                configMapKeyRef:
+                  name: is-person-detector-config
+                  key: MODEL_VERSION
+            - name: MODEL_FORMAT
+              valueFrom:
+                configMapKeyRef:
+                  name: is-person-detector-config
+                  key: MODEL_FORMAT
+            - name: MODEL_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: is-person-detector-config
+                  key: MODEL_URL
+            - name: MODELS_DIR
+              value: /app/models
+            - name: ENGINE_PRECISION
+              value: "fp16"
+            - name: CUDA_DISABLE_CONTROL
+              value: "true"
+            - name: REID_ENABLED
+              value: "1"
+            - name: REID_MODEL_NAME
+              value: "osnet_ain_x1_0"
+            - name: TORCH_HOME
+              value: "/app/models/torch"
+          volumeMounts:
+            - name: models
+              mountPath: /app/models
+          resources:
+            requests:
+              nvidia.com/gpu: "1"
+              nvidia.com/gpumem: "1500"
+              nvidia.com/gpucores: "0"
+            limits:
+              nvidia.com/gpu: "1"
+              nvidia.com/gpumem: "1500"
+              nvidia.com/gpucores: "0"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+
+      containers:
+        - name: detector
+          image: 10.10.50.125:5000/is-person-detector:2.1.2-osnet-embedding
+          imagePullPolicy: Always
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              ordinal="${HOSTNAME##*-}"
+              camera_id="$(sed -n "$((ordinal + 1))p" /etc/cameras/camera_ids)"
+              if [ -z "${camera_id}" ]; then
+                echo "camera_id not found for pod ordinal ${ordinal}" >&2
+                exit 1
+              fi
+              export CAMERA_ID="${camera_id}"
+              exec python /app/main.py --mode inference
+          env:
+            - name: MODEL_VERSION
+              valueFrom:
+                configMapKeyRef:
+                  name: is-person-detector-config
+                  key: MODEL_VERSION
+            - name: MODEL_FORMAT
+              valueFrom:
+                configMapKeyRef:
+                  name: is-person-detector-config
+                  key: MODEL_FORMAT
+            - name: CONFIDENCE_THRESHOLD
+              valueFrom:
+                configMapKeyRef:
+                  name: is-person-detector-config
+                  key: CONFIDENCE_THRESHOLD
+            - name: BROKER_URI
+              valueFrom:
+                secretKeyRef:
+                  name: rabbitmq-uri
+                  key: uri
+            - name: ZIPKIN_HOST
+              value: "http://zipkin:9411/api/v2/spans"
+            - name: FRAME_TRACE_SAMPLE_RATIO
+              value: "0.01"
+            - name: STREAM_EXPIRATION_SECONDS
+              value: "2.0"
+            - name: MODELS_DIR
+              value: /app/models
+            - name: ENGINE_PRECISION
+              value: "fp16"
+            - name: CUDA_DISABLE_CONTROL
+              value: "true"
+            - name: MODEL_WARMUP_RUNS
+              value: "0"
+            - name: REID_ENABLED
+              value: "1"
+            - name: REID_MODEL_NAME
+              value: "osnet_ain_x1_0"
+            - name: REID_BATCH_SIZE
+              value: "16"
+            - name: TORCH_HOME
+              value: "/app/models/torch"
+            - name: IOU
+              valueFrom:
+                configMapKeyRef:
+                  name: is-person-detector-config
+                  key: IOU
+            - name: VISUALIZATION_ENABLED
+              value: "0"
+            - name: VISUALIZATION_QUALITY
+              value: "80"
+            - name: VISUALIZATION_MAX_WIDTH
+              value: "854"
+            - name: STARTED_PATH
+              value: "/tmp/detector.started"
+            - name: LIVENESS_PATH
+              value: "/tmp/detector.live"
+            - name: READINESS_PATH
+              value: "/tmp/detector.ready"
+          volumeMounts:
+            - name: models
+              mountPath: /app/models
+            - name: cameras
+              mountPath: /etc/cameras
+              readOnly: true
+            - name: runtime
+              mountPath: /tmp
+          startupProbe:
+            exec:
+              command: ["/bin/sh", "-c", "test -f /tmp/detector.started"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 18
+          livenessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "test -f /tmp/detector.live && test $(( $(date +%s) - $(stat -c %Y /tmp/detector.live) )) -lt 45"]
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "test -f /tmp/detector.ready && test $(( $(date +%s) - $(stat -c %Y /tmp/detector.ready) )) -lt 10"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            # O modo pt normalmente requer mais gpumem/memória que engine.
+            # Ajuste estes valores de acordo com o modelo e a GPU do cluster.
+            requests:
+              cpu: "1000m"
+              memory: "900Mi"
+              nvidia.com/gpu: "1"
+              nvidia.com/gpumem: "500"
+              nvidia.com/gpucores: "0"
+            limits:
+              cpu: "1500m"
+              memory: "1200Mi"
+              nvidia.com/gpu: "1"
+              nvidia.com/gpumem: "500"
+              nvidia.com/gpucores: "0"
+
+      volumes:
+        - name: cameras
+          configMap:
+            name: is-person-detector-config
+            items:
+              - key: camera_ids
+                path: camera_ids
+        - name: models
+          persistentVolumeClaim:
+            claimName: yolo-models-pvc
+        - name: runtime
+          emptyDir: {}

@@ -1,0 +1,38 @@
+[project]
+name = "is-person-detector"
+version = "0.0.1"
+description = "Person detector for cameras from LabSEA"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "is-msgs-sea==1.3.0",
+    "is-wire-sea[zipkin]==2.0.1",
+    "protobuf>=5.29,<8",
+    "torch==2.12.0",
+    "torchvision==0.27.0",
+    "tensorrt-cu13==10.13.3.9",
+    "tensorrt-cu13-bindings==10.13.3.9",
+    "tensorrt-cu13-libs==10.13.3.9",
+    "onnx==1.17.0",
+    "onnxruntime-gpu==1.19.2",
+    "onnxslim==0.1.96",
+    "ultralytics==8.4.39",
+    "numpy==1.26.4",
+    "lap==0.5.13",
+    "grpcio-tools==1.76.0",
+    "torchreid==0.2.5",
+    "gdown==5.2.0",
+    "tensorboard==2.20.0",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+
+[[tool.uv.index]]
+name = "nvidia"
+url = "https://pypi.nvidia.com"

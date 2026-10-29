@@ -1,0 +1,46 @@
+# Python environments, caches and build artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+wheels/
+*.whl
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.uv-cache/
+uv-cache/
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+.aws/
+.codex/
+.agents/
+
+# Downloaded models and generated inference engines
+models/
+app/models/
+*.pt
+*.pth
+*.onnx
+*.engine
+!Dockerfile.engine
+
+# Backups, logs and editor files
+*.orig
+*.rej
+*.log
+*.tmp
+*.swp
+*~
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

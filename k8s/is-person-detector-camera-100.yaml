@@ -1,0 +1,228 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: is-person-detector-camera-100
+  labels:
+    app: is-person-detector-camera-100
+    camera-id: '100'
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: is-person-detector-camera-100
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      annotations:
+        is-person-detector/model-format: engine
+        is-person-detector/model-version: yolo26x-pose
+      labels:
+        app: is-person-detector-camera-100
+        camera-id: '100'
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - args:
+        - exec env CAMERA_ID=100 python /app/main.py --mode inference
+        command:
+        - /bin/sh
+        - -ec
+        env:
+        - name: MODEL_VERSION
+          valueFrom:
+            configMapKeyRef:
+              key: MODEL_VERSION
+              name: is-person-detector-config
+        - name: MODEL_FORMAT
+          valueFrom:
+            configMapKeyRef:
+              key: MODEL_FORMAT
+              name: is-person-detector-config
+        - name: CONFIDENCE_THRESHOLD
+          valueFrom:
+            configMapKeyRef:
+              key: CONFIDENCE_THRESHOLD
+              name: is-person-detector-config
+        - name: BROKER_URI
+          valueFrom:
+            secretKeyRef:
+              key: uri
+              name: rabbitmq-uri
+        - name: ZIPKIN_HOST
+          value: http://zipkin:9411/api/v2/spans
+        - name: FRAME_TRACE_SAMPLE_RATIO
+          value: '0.01'
+        - name: STREAM_EXPIRATION_SECONDS
+          value: '2.0'
+        - name: MODELS_DIR
+          value: /app/models
+        - name: ENGINE_PRECISION
+          value: fp16
+        - name: CUDA_DISABLE_CONTROL
+          value: 'true'
+        - name: MODEL_WARMUP_RUNS
+          value: '0'
+        - name: REID_ENABLED
+          value: '1'
+        - name: REID_MODEL_NAME
+          value: osnet_ain_x1_0
+        - name: REID_BATCH_SIZE
+          value: '16'
+        - name: TORCH_HOME
+          value: /app/models/torch
+        - name: IOU
+          valueFrom:
+            configMapKeyRef:
+              key: IOU
+              name: is-person-detector-config
+        - name: VISUALIZATION_ENABLED
+          value: '1'
+        - name: VISUALIZATION_QUALITY
+          value: '80'
+        - name: VISUALIZATION_MAX_WIDTH
+          value: '854'
+        - name: STARTED_PATH
+          value: /tmp/detector.started
+        - name: LIVENESS_PATH
+          value: /tmp/detector.live
+        - name: READINESS_PATH
+          value: /tmp/detector.ready
+        image: 10.10.50.125:5000/is-person-detector:2.1.2-osnet-embedding
+        imagePullPolicy: Always
+        livenessProbe:
+          exec:
+            command:
+            - /bin/sh
+            - -c
+            - test -f /tmp/detector.live && test $(( $(date +%s) - $(stat -c %Y /tmp/detector.live)
+              )) -lt 45
+          failureThreshold: 3
+          periodSeconds: 15
+          successThreshold: 1
+          timeoutSeconds: 5
+        name: detector
+        readinessProbe:
+          exec:
+            command:
+            - /bin/sh
+            - -c
+            - test -f /tmp/detector.ready && test $(( $(date +%s) - $(stat -c %Y /tmp/detector.ready)
+              )) -lt 10
+          failureThreshold: 2
+          periodSeconds: 5
+          successThreshold: 1
+          timeoutSeconds: 3
+        resources:
+          limits:
+            cpu: 1500m
+            memory: 1200Mi
+            nvidia.com/gpu: '1'
+            nvidia.com/gpucores: '0'
+            nvidia.com/gpumem: '500'
+          requests:
+            cpu: '1'
+            memory: 900Mi
+            nvidia.com/gpu: '1'
+            nvidia.com/gpucores: '0'
+            nvidia.com/gpumem: '500'
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+        startupProbe:
+          exec:
+            command:
+            - /bin/sh
+            - -c
+            - test -f /tmp/detector.started
+          failureThreshold: 18
+          periodSeconds: 10
+          successThreshold: 1
+          timeoutSeconds: 5
+        terminationMessagePath: /dev/termination-log
+        terminationMessagePolicy: File
+        volumeMounts:
+        - mountPath: /app/models
+          name: models
+        - mountPath: /tmp
+          name: runtime
+      dnsPolicy: ClusterFirst
+      initContainers:
+      - args:
+        - 'exec python /app/main.py --mode verify-model
+
+          '
+        command:
+        - /bin/sh
+        - -ec
+        env:
+        - name: MODEL_VERSION
+          valueFrom:
+            configMapKeyRef:
+              key: MODEL_VERSION
+              name: is-person-detector-config
+        - name: MODEL_FORMAT
+          valueFrom:
+            configMapKeyRef:
+              key: MODEL_FORMAT
+              name: is-person-detector-config
+        - name: MODEL_URL
+          valueFrom:
+            configMapKeyRef:
+              key: MODEL_URL
+              name: is-person-detector-config
+        - name: MODELS_DIR
+          value: /app/models
+        - name: ENGINE_PRECISION
+          value: fp16
+        - name: CUDA_DISABLE_CONTROL
+          value: 'true'
+        - name: REID_ENABLED
+          value: '1'
+        - name: REID_MODEL_NAME
+          value: osnet_ain_x1_0
+        - name: TORCH_HOME
+          value: /app/models/torch
+        image: 10.10.50.125:5000/is-person-detector:2.1.2-osnet-embedding
+        imagePullPolicy: Always
+        name: prepare-model
+        resources:
+          limits:
+            nvidia.com/gpu: '1'
+            nvidia.com/gpucores: '0'
+            nvidia.com/gpumem: '1500'
+          requests:
+            nvidia.com/gpu: '1'
+            nvidia.com/gpucores: '0'
+            nvidia.com/gpumem: '1500'
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        terminationMessagePath: /dev/termination-log
+        terminationMessagePolicy: File
+        volumeMounts:
+        - mountPath: /app/models
+          name: models
+      nodeSelector:
+        gpu: 'on'
+      restartPolicy: Always
+      schedulerName: hami-scheduler
+      securityContext:
+        fsGroup: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 20
+      volumes:
+      - name: models
+        persistentVolumeClaim:
+          claimName: yolo-models-pvc
+      - emptyDir: {}
+        name: runtime
