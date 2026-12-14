@@ -1,15 +1,16 @@
-from is_wire.core import Channel, StreamSubscription, Message, Logger, ZipkinTracing
+from is_wire.core import Channel, Message, Logger, ZipkinTracing
 from concurrent.futures import ThreadPoolExecutor
 from queue import Queue, Full, Empty
 from is_msgs.image_pb2 import Image, ObjectAnnotations
 from threading import Event
 from ultralytics import YOLO
-from torchreid.reid.utils import FeatureExtractor
+from reid import ReidConfig, create_reid, prepare_reid
+from latest_frame import LatestFrameReceiver
 import urllib.request
 import numpy as np
 import argparse
-import socket
 import fcntl
+import hashlib
 import signal
 import re
 import shutil
@@ -19,6 +20,7 @@ import cv2
 import os
 import tempfile
 import unicodedata
+import zipfile
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 MODEL_VERSION        = os.getenv("MODEL_VERSION", "yolo26x-pose")
@@ -28,6 +30,7 @@ MODELS_DIR           = os.getenv("MODELS_DIR", "/app/models")
 MODEL_PT_PATH        = f"{MODELS_DIR}/{MODEL_VERSION}.pt"
 BROKER_URI           = os.getenv("BROKER_URI", "amqp://guest:guest@rabbitmq:5672")
 MODEL_URL            = os.getenv("MODEL_URL", "").strip()
+MODEL_SHA256         = os.getenv("MODEL_SHA256", "").strip().lower()
 CAMERA_ID            = os.getenv("CAMERA_ID", "1")
 CONFIDENCE_THRESHOLD = float(os.getenv("CONFIDENCE_THRESHOLD", "0.40"))
 TRACKER_ENABLED      = os.getenv("TRACKER_ENABLED", "0").strip().lower() not in {"0", "false", "no"}
@@ -43,12 +46,15 @@ VISUALIZATION_QUALITY = int(os.getenv("VISUALIZATION_QUALITY", "80"))
 # leaving the full-resolution frame untouched for YOLO inference.
 VISUALIZATION_MAX_WIDTH = int(os.getenv("VISUALIZATION_MAX_WIDTH", "854"))
 REID_ENABLED          = os.getenv("REID_ENABLED", "1").strip().lower() not in {"0", "false", "no"}
+REID_MODEL_FORMAT     = os.getenv("REID_MODEL_FORMAT", MODEL_FORMAT).strip().lower().lstrip(".")
+REID_ENGINE_PRECISION = os.getenv("REID_ENGINE_PRECISION", "fp16").strip().lower()
 REID_MODEL_NAME       = os.getenv("REID_MODEL_NAME", "osnet_ain_x1_0")
 REID_MODEL_PATH       = os.getenv("REID_MODEL_PATH", "").strip() or None
 REID_BATCH_SIZE       = max(1, int(os.getenv("REID_BATCH_SIZE", "16")))
 STARTED_PATH          = os.getenv("STARTED_PATH", "/tmp/detector.started")
 LIVENESS_PATH         = os.getenv("LIVENESS_PATH", "/tmp/detector.live")
 READINESS_PATH        = os.getenv("READINESS_PATH", "/tmp/detector.ready")
+LAST_FRAME_PATH       = os.getenv("LAST_FRAME_PATH", "/tmp/detector.last-frame")
 
 
 def _slugify(value: str) -> str:
@@ -148,21 +154,46 @@ def to_np(img: Image) -> np.ndarray:
     return frame
 
 
+def checkpoint_is_valid(path: str) -> bool:
+    try:
+        with open(path, "rb") as checkpoint:
+            prefix = checkpoint.read(4)
+            if not prefix:
+                return False
+            checkpoint.seek(0)
+            if MODEL_SHA256:
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: checkpoint.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                return digest.hexdigest() == MODEL_SHA256
+            if b"PK\x03\x04".startswith(prefix):
+                return zipfile.is_zipfile(checkpoint)
+            # Checkpoints PyTorch legados também podem usar um formato sem ZIP.
+            return True
+    except FileNotFoundError:
+        return False
+
+
 def verify_pt() -> None:
-    """Garante que o checkpoint PyTorch exista no diretório compartilhado."""
-    # Se o arquivo já existe, não é necessário escrever no PVC nem no lock.
-    if os.path.exists(MODEL_PT_PATH):
+    """Valida o checkpoint em cache ou publica um novo download completo."""
+    if MODEL_SHA256 and not re.fullmatch(r"[0-9a-f]{64}", MODEL_SHA256):
+        raise ValueError("MODEL_SHA256 must contain 64 hexadecimal characters")
+    if checkpoint_is_valid(MODEL_PT_PATH):
         return
     os.makedirs(MODELS_DIR, exist_ok=True)
     with open(MODEL_DOWNLOAD_LOCK_PATH, "w", encoding="utf-8") as download_lock:
         fcntl.flock(download_lock, fcntl.LOCK_EX)
-        if os.path.exists(MODEL_PT_PATH):
+        if checkpoint_is_valid(MODEL_PT_PATH):
             return
         if not MODEL_URL:
-            raise RuntimeError(f"Model file not found and MODEL_URL is empty: {MODEL_PT_PATH}")
-        urllib.request.urlretrieve(MODEL_URL, MODEL_PT_PATH)
-        if not os.path.exists(MODEL_PT_PATH):
-            raise RuntimeError(f"Download failed: {MODEL_PT_PATH}")
+            raise RuntimeError(f"Model file missing or invalid and MODEL_URL is empty: {MODEL_PT_PATH}")
+        # O diretório temporário fica no mesmo volume para permitir rename atômico.
+        with tempfile.TemporaryDirectory(prefix=".checkpoint-", dir=MODELS_DIR) as download_dir:
+            downloaded_path = os.path.join(download_dir, os.path.basename(MODEL_PT_PATH))
+            urllib.request.urlretrieve(MODEL_URL, downloaded_path)
+            if not checkpoint_is_valid(downloaded_path):
+                raise RuntimeError(f"Downloaded checkpoint failed validation: {MODEL_PT_PATH}")
+            os.replace(downloaded_path, MODEL_PT_PATH)
 
 
 def verify_engine() -> None:
@@ -208,16 +239,23 @@ def verify_engine() -> None:
             raise RuntimeError(f"Engine export failed: {MODEL_ENGINE_PATH}")
 
 
-def verify_reid() -> None:
-    """Baixa/verifica os pesos do OSNet no cache persistente do pod."""
-    if not REID_ENABLED:
-        return
-    FeatureExtractor(
+def reid_config() -> ReidConfig:
+    return ReidConfig(
         model_name=REID_MODEL_NAME,
         model_path=REID_MODEL_PATH,
+        model_format=REID_MODEL_FORMAT,
+        precision=REID_ENGINE_PRECISION,
+        batch_size=REID_BATCH_SIZE,
+        models_dir=MODELS_DIR,
+        gpu_suffix=GPU_SUFFIX,
         device=REID_DEVICE,
-        verbose=False,
     )
+
+
+def verify_reid() -> None:
+    """Prepara o OSNet somente quando a extração de embeddings está habilitada."""
+    if REID_ENABLED:
+        prepare_reid(reid_config())
 
 
 def verify_model() -> None:
@@ -237,11 +275,7 @@ class SkeletonsDetector:
         self._tracker_config = TRACKER_CONFIG
         self._reid = None
         if REID_ENABLED:
-            self._reid = FeatureExtractor(
-                model_name=REID_MODEL_NAME,
-                model_path=REID_MODEL_PATH,
-                device=REID_DEVICE,
-            )
+            self._reid = create_reid(reid_config())
         dummy = np.zeros((640, 480, 3), dtype=np.uint8)
         with torch.inference_mode():
             for _ in range(max(0, MODEL_WARMUP_RUNS)):
@@ -491,6 +525,17 @@ class VisualizationPublisher:
 # ── Main loop ─────────────────────────────────────────────────────────────────
 def run_inference() -> None:
     log      = Logger(name=SERVICE_NAME)
+
+    def clear_health() -> None:
+        for path in (STARTED_PATH, LIVENESS_PATH, READINESS_PATH, LAST_FRAME_PATH):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                log.warn("Não foi possível limpar healthcheck: {}", exc)
+
+    clear_health()
     log.info(
         "Modelo selecionado: format={} path={} gpu={} index={} device={}",
         MODEL_FORMAT,
@@ -505,13 +550,9 @@ def run_inference() -> None:
             "Run with --mode verify-model before inference."
         )
     detector = SkeletonsDetector(MODEL_PATH)
+    log.info("Extractor OSNet: enabled={} format={} precision={}",
+             REID_ENABLED, REID_MODEL_FORMAT, REID_ENGINE_PRECISION)
     exporter = create_exporter(SERVICE_NAME, ZIPKIN_HOST, log)
-
-    channel = Channel(uri=BROKER_URI)
-    stream = StreamSubscription(channel, group=f"person-detector-{CAMERA_ID}")
-    stream.subscribe(f"CameraGateway.{CAMERA_ID}.Frame")
-    log.info("Connected to broker: {}", BROKER_URI)
-    log.info("Subscribed to camera: {}", CAMERA_ID)
 
     det_topic        = f"SkeletonDetector.{CAMERA_ID}.Detection"
     stop_event       = Event()
@@ -554,6 +595,7 @@ def run_inference() -> None:
 
     publisher_future = publisher.submit(publish_detections)
     visualizer = VisualizationPublisher(BROKER_URI, CAMERA_ID, log) if VISUALIZATION_ENABLED else None
+    receiver = LatestFrameReceiver(BROKER_URI, CAMERA_ID, log)
 
     def touch_health(path: str) -> None:
         try:
@@ -564,47 +606,59 @@ def run_inference() -> None:
 
     def request_stop(_signum=None, _frame=None) -> None:
         stop_event.set()
-        stream.stop()
+        receiver.stop()
 
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
-    touch_health(STARTED_PATH)
-    touch_health(LIVENESS_PATH)
-
     try:
+        while not stop_event.is_set() and not receiver.ready.wait(0.1):
+            if receiver.future.done():
+                raise RuntimeError(f"Worker de recepção terminou: {receiver.future.exception()}")
+        if stop_event.is_set():
+            return
+        touch_health(STARTED_PATH)
+        next_health_update = 0.0
+        last_replaced_total = 0
         while not stop_event.is_set():
+            if receiver.future.done():
+                raise RuntimeError(f"Worker de recepção terminou: {receiver.future.exception()}")
             if publisher_future.done():
                 error = publisher_future.exception()
                 raise RuntimeError(f"Worker de publicação terminou: {error}")
             if visualizer is not None and visualizer._future.done():
                 error = visualizer._future.exception()
                 raise RuntimeError(f"Worker de visualização terminou: {error}")
-            touch_health(LIVENESS_PATH)
+            now = time.monotonic()
+            if now >= next_health_update:
+                touch_health(LIVENESS_PATH)
+                if receiver.ready.is_set():
+                    touch_health(READINESS_PATH)
+                next_health_update = now + 1.0
             try:
-                msg = stream.consume(timeout=0.1)
-            except (socket.timeout, TimeoutError):
+                incoming = receiver.buffer.get(timeout=0.1)
+            except Empty:
                 continue
-            if not isinstance(msg, Message):
+            if incoming is None:
                 continue
+            msg = incoming.message
+            input_wait_ms = (time.perf_counter() - incoming.received_at) * 1000
+            replaced_since_last = incoming.replaced_total - last_replaced_total
+            last_replaced_total = incoming.replaced_total
 
             tracer = exporter.tracer(span_context=msg.extract_tracing())
             span = tracer.start_span(name="frame_pipeline")
-            acknowledged = False
             try:
+                span.add_attribute("frame.input_wait_ms", round(input_wait_ms, 2))
+                span.add_attribute("frame.input_received_total", incoming.received_total)
+                span.add_attribute("frame.input_replaced_total", incoming.replaced_total)
+                span.add_attribute("frame.input_replaced_since_last", replaced_since_last)
                 decode_started = time.perf_counter()
                 image_msg = msg.unpack(Image)
                 frame = to_np(image_msg)
                 if frame.size == 0:
-                    msg.ack()
-                    acknowledged = True
                     span.add_attribute("frame.drop_reason", "decode_failed")
                     continue
                 decode_ms = (time.perf_counter() - decode_started) * 1000
-
-                # O stream é latest-only; liberar o prefetch antes da inferência
-                # evita que um frame antigo bloqueie o mais recente.
-                msg.ack()
-                acknowledged = True
 
                 span.add_attribute("camera.id", CAMERA_ID)
                 span.add_attribute("frame.sequence", int(image_msg.sequence))
@@ -618,7 +672,9 @@ def run_inference() -> None:
                 result = detector.detect(frame)
                 detection_ms = (time.perf_counter() - detection_started) * 1000
                 bboxes, kpts_all, confs, track_ids, kp_scores = detector.extract_arrays(result)
+                embedding_started = time.perf_counter()
                 embeddings = detector.extract_embeddings(frame, bboxes)
+                embedding_ms = (time.perf_counter() - embedding_started) * 1000
 
                 pack_started = time.perf_counter()
                 obs = detector.build_annotations(
@@ -630,10 +686,16 @@ def run_inference() -> None:
                     embeddings,
                     frame.shape,
                 )
-                obs.frame_id = int(image_msg.sequence)
+                obs.image_sequence = image_msg.sequence
+                # Keep the legacy int64 field for consumers that use it as a sequence.
+                if obs.image_sequence < 2**63:
+                    obs.frame_id = obs.image_sequence
+                if image_msg.HasField("header"):
+                    obs.header.CopyFrom(image_msg.header)
                 det_msg = Message()
                 det_msg.topic = det_topic
                 det_msg.created_at = time.time()
+                det_msg.metadata["timestamp_source"] = image_msg.timestamp_source
                 det_msg.inject_tracing(span)
                 det_msg.pack(obs)
                 pack_ms = (time.perf_counter() - pack_started) * 1000
@@ -653,35 +715,30 @@ def run_inference() -> None:
                     span.add_attribute("visualization.submitted", True)
 
                 span.add_attribute("model.inference_ms", round(detection_ms, 2))
+                span.add_attribute("detection.embedding_ms", round(embedding_ms, 2))
+                span.add_attribute("reid.enabled", REID_ENABLED)
+                span.add_attribute("reid.model", REID_MODEL_NAME)
+                span.add_attribute("reid.model_format", REID_MODEL_FORMAT)
                 span.add_attribute("detection.pack_ms", round(pack_ms, 2))
                 span.add_attribute("detection.count", len(bboxes))
                 span.add_attribute("detection.embedding_dimension", int(embeddings.shape[1]) if embeddings.ndim == 2 else 0)
                 span.add_attribute("detection.queue_depth", pub_queue.qsize())
-                touch_health(READINESS_PATH)
+                touch_health(LAST_FRAME_PATH)
             except Exception as exc:
                 span.add_attribute("error.type", type(exc).__name__)
                 span.add_attribute("error.message", str(exc)[:256])
                 log.warn("Falha ao processar frame da câmera {}: {}", CAMERA_ID, exc)
-                if not acknowledged:
-                    try:
-                        msg.reject(requeue=False)
-                    except Exception:
-                        pass
             finally:
                 tracer.end_span()
     finally:
         stop_event.set()
-        stream.stop()
+        clear_health()
+        receiver.close()
         if visualizer is not None:
             visualizer.close()
         publisher.shutdown(wait=True, cancel_futures=True)
-        channel.close()
         exporter.force_flush(timeout_millis=5000)
         exporter.shutdown()
-        try:
-            os.unlink(READINESS_PATH)
-        except FileNotFoundError:
-            pass
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────

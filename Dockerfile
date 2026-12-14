@@ -11,11 +11,11 @@ RUN apt-get update && apt-get install -y \
 
 WORKDIR /app
 
-COPY requirements.txt ./
+COPY requirements.txt requirements-transport.txt ./
 
-RUN sed '/^torchreid==/d' requirements.txt > /tmp/requirements-base.txt && \
+RUN sed '/^torchreid==/d' requirements.txt > requirements-base.txt && \
     python -m pip install --break-system-packages --no-cache-dir \
-        --only-binary=:all: -r /tmp/requirements-base.txt && \
+        --only-binary=:all: -r requirements-base.txt && \
     python -m pip install --break-system-packages --no-cache-dir --no-deps \
         torchreid==0.2.5
 
@@ -33,9 +33,6 @@ RUN groupadd --gid 10001 appuser && \
     mkdir -p /app/models && \
     chown -R 10001:10001 /app /home/appuser
 
-COPY tools/ /tmp/tools/
-RUN python /tmp/tools/generate_patched_is_msgs.py /app/is_msgs
-
 COPY --chown=10001:10001 src/ /app/
 
 ENV YOLO_CONFIG_DIR=/tmp
@@ -47,5 +44,4 @@ USER 10001:10001
 # usando o PVC e o container principal inicia diretamente em inferência.
 CMD ["/bin/sh", "-ec", "python /app/main.py --mode verify-model && exec python /app/main.py --mode inference"]
 # To build the Docker image, run:
-# docker build -t 10.10.50.125:5000/is-person-detector:2.1.2-osnet-embedding .
-# docker push 10.10.50.125:5000/is-person-detector:2.1.2-osnet-embedding
+# docker build -t is-person-detector:local .

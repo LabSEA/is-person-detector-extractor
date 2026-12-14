@@ -14,7 +14,7 @@ Essa opção mantém o estado do tracker isolado, evita competição entre infer
 - Detecção: `SkeletonDetector.<camera_id>.Detection`, mensagem `ObjectAnnotations`.
 - Visualização: `SkeletonDetector.<camera_id>.Frame`, mensagem `Image` contendo JPEG anotado.
 
-Cada `ObjectAnnotation` também pode conter `embedding`, um vetor `float` L2-normalizado gerado pelo `osnet_ain_x1_0` do Torchreid. O campo protobuf usa o número 6 e é aditivo, portanto consumidores antigos continuam compatíveis.
+Cada `ObjectAnnotation` também pode conter `embedding`, um vetor `float` L2-normalizado gerado pelo `osnet_ain_x1_0` do Torchreid. O campo protobuf usa o número 6 no `is-msgs-sea 1.4.0`. O transporte usa `is-wire-sea 3.1.0`.
 
 A entrada de câmera usa `StreamSubscription`, com prefetch 1 e fila de tamanho 1, descartando frames antigos quando a inferência está ocupada. A visualização desenha bounding boxes, confiança, IDs do tracker, keypoints e as conexões do esqueleto COCO-17. Ela é processada em uma thread separada e também é publicada com semântica de stream.
 
@@ -27,6 +27,7 @@ Variáveis principais:
 - `FRAME_TRACE_SAMPLE_RATIO`: amostragem raiz do Zipkin/OpenTelemetry; padrão `0.01` (1%).
 - `STREAM_EXPIRATION_SECONDS`: expiração de frames e detecções latest-only; padrão `2.0`.
 - `MODEL_VERSION` e `MODELS_DIR`: nome e diretório compartilhado do modelo.
+- `MODEL_SHA256` confere a integridade do checkpoint `.pt`. Atualize o valor ao trocar `MODEL_URL` ou use um valor vazio para um checkpoint sem digest publicado.
 - `MODEL_FORMAT`: formato usado na inferência; `engine` (padrão) ou `pt`.
   As formas `.engine` e `.pt` também são aceitas.
 - `ENGINE_PRECISION`: precisão usada na exportação TensorRT; só se aplica a `engine`.
@@ -37,6 +38,7 @@ Variáveis principais:
   visível no tracing.
 - `CONFIDENCE_THRESHOLD` e `IOU`: parâmetros da detecção.
 - `TRACKER_ENABLED`: habilita tracking persistente.
+- `REID_MODEL_FORMAT` seleciona `engine` ou `pt` para o OSNet. O padrão segue `MODEL_FORMAT`. O Compose usa PyTorch para o OSNet e os manifestos de `odin` usam TensorRT FP16.
 - `VISUALIZATION_ENABLED`: habilita o tópico visual; padrão `1`.
 - `VISUALIZATION_QUALITY`: qualidade JPEG de 0 a 100; padrão `80`.
 - `VISUALIZATION_MAX_WIDTH`: largura máxima visual em pixels; padrão `854` (aproximadamente 480p em 16:9).
@@ -60,6 +62,11 @@ Nos dois modos, `MODEL_URL` aponta para o checkpoint `.pt` de origem. O modo
 `pt` usa `<MODELS_DIR>/<MODEL_VERSION>.pt`; o modo `engine` gera e usa o
 arquivo com precisão e GPU no nome.
 
+O download é validado em um diretório temporário do mesmo volume antes de
+entrar no cache. O Compose e o ConfigMap usam o SHA-256 publicado para o
+checkpoint padrão. Ao trocar de checkpoint, use um novo `MODEL_VERSION`
+para gerar engines com a versão correspondente. [Release do Ultralytics](https://github.com/ultralytics/assets/releases/expanded_assets/v8.4.0)
+
 ## Execução local
 
 ```bash
@@ -71,6 +78,7 @@ Para iniciar quatro containers locais, um por câmera, todos usando a GPU
 física `1` e publicando frames anotados:
 
 ```bash
+docker build -t is-person-detector:local .
 docker compose up -d
 docker compose logs -f
 ```
@@ -96,24 +104,21 @@ containers: com `pt`, o init container garante o checkpoint; com `engine`, ele
 garante o TensorRT correspondente à GPU. Em um restart, o arquivo persistido no
 PVC é reutilizado.
 
+Os manifestos usam o PVC local `yolo-models-pvc` e fixam os pods no nó
+`odin`, onde o volume `hostPath` reside. A instalação existente já tem o
+volume vinculado. Um rollout para vários nós requer armazenamento
+compartilhado antes da migração.
+
 O checkpoint `.pt` geralmente exige mais memória de GPU e RAM que o engine
 TensorRT. Ao trocar para `pt`, ajuste `resources.requests` e `resources.limits`
 de acordo com o modelo e a GPU disponíveis.
 
-O init container também baixa os pesos do `osnet_ain_x1_0` para `/app/models/torch` no PVC. O cluster precisa permitir essa saída na primeira inicialização; em ambiente sem internet, preencha o cache ou configure `REID_MODEL_PATH` com um checkpoint local.
+O init container prepara o OSNet no mesmo PVC. Na primeira exportação
+TensorRT, ele baixa os pesos para `/app/models/torch`. Em ambiente sem acesso
+externo, preencha o cache ou configure `REID_MODEL_PATH` com um checkpoint local.
 
-Para publicar a imagem usada pelo manifesto:
-
-```bash
-docker buildx build --platform linux/amd64 -f Dockerfile.engine \
-  -t 10.10.50.125:5000/is-person-detector:2.1.2-osnet-embedding --push .
-```
-
-Depois aplique o deployment:
-
-```bash
-kubectl apply -f k8s/is-person-detector-multicamera.yaml
-```
+O [plano de rollout em odin](k8s/rollout-odin.md) cobre a publicação da
+imagem, a validação com uma câmera, a expansão para nove e o rollback.
 
 ### Regra entre câmeras e réplicas
 
@@ -138,14 +143,7 @@ Ao remover câmeras, ajuste os dois valores antes de aplicar:
 replicas: 7
 ```
 
-Depois execute:
-
-```bash
-docker build -t miguelgrigorio27/is-person-detector:2.0.0 .
-docker push miguelgrigorio27/is-person-detector:2.0.0
-kubectl apply -f k8s/is-person-detector-multicamera.yaml
-kubectl rollout status statefulset/is-person-detector
-```
+Depois reaplique o manifesto multicâmera e acompanhe o rollout.
 
 Validações úteis:
 
@@ -157,7 +155,10 @@ kubectl logs statefulset/is-person-detector -c detector
 
 ## Latência e operação
 
-O serviço descarta frames antigos na entrada quando há acúmulo, reutiliza conexões UDP e mantém a publicação assíncrona. A fila de detecções também é limitada para impedir crescimento ilimitado de memória. O modelo é aquecido na inicialização; esse custo ocorre somente durante o startup.
+Uma thread recebe e confirma continuamente os frames no RabbitMQ. Ela guarda
+apenas o frame pendente mais recente para a inferência. A publicação de
+detecções e o JPEG de visualização usam threads e filas próprias de um item.
+O modelo é aquecido na inicialização.
 
 O stream exige que o produtor de imagens também publique frames com `publish_stream`. O detector usa um grupo estável por câmera (`person-detector-<camera_id>`); não reutilize esse grupo para outro estágio que precise receber uma cópia independente dos frames.
 
@@ -167,6 +168,45 @@ Ao investigar desempenho, compare separadamente decode da imagem, inferência Te
 
 Os workers de publicação de detecções e visualização recriam a conexão com o broker quando ocorre uma falha, usando backoff de até 30 segundos. As filas são limitadas para evitar crescimento de memória.
 
-O processo mantém marcadores separados: startup após modelo/broker inicializados, liveness enquanto o loop principal progride e readiness somente depois de um frame válido inferido recentemente. Assim, câmera sem frames deixa o pod `NotReady` sem confundir indisponibilidade da fonte com travamento do processo.
+No Kubernetes, a prontidão exige o aquecimento inicial do modelo, a assinatura no RabbitMQ e um loop de consumo ativo. A implantação avança mesmo com câmeras sem frames. O arquivo `/tmp/detector.last-frame` registra o último frame processado para diagnosticar a disponibilidade da câmera. O caminho pode ser definido com `LAST_FRAME_PATH`.
 
-Detecções e frames anotados usam `publish_stream()` com expiração curta e fila local de um item. `ObjectAnnotations.frame_id` recebe a sequência da imagem original; o frame anotado preserva `header`, `sequence` e `timestamp_source`. O tracing usa somente OpenTelemetry/Zipkin v2, com propagação B3 feita pelo `is-wire-sea`; o Commtrace UDP legado não é utilizado.
+Detecções e frames anotados usam `publish_stream()` com expiração curta e fila local de um item. O frame anotado preserva `header`, `sequence` e `timestamp_source`. O tracing usa OpenTelemetry/Zipkin v2 com propagação B3 feita pelo `is-wire-sea`.
+
+### Spans e horários
+
+- `frame_pipeline` começa quando o loop de inferência retira um frame do
+  buffer local. O contexto B3 de entrada vira o pai quando presente.
+  `frame.input_wait_ms` mede a espera anterior ao span. O span registra
+  descartes no buffer, decode, inferência YOLO, extração ReID e empacotamento.
+- `detection_publish` é filho de `frame_pipeline` e mede a chamada de
+  publicação ao RabbitMQ. `messaging.queue_wait_ms` é calculado desde a
+  criação do envelope, incluindo o fim do empacotamento e a espera até o
+  worker publicar.
+- O exportador envia em lote para `/api/v2/spans`. Por padrão, amostra 1%
+  dos traces iniciados no detector e segue a decisão de amostragem do pai
+  para traces recebidos. O frame visual preserva os metadados de origem,
+  com um envelope próprio.
+- A detecção usa o `ObjectAnnotations` oficial de `is-msgs-sea 1.4.0`.
+  Leia `header.stamp` para sincronizar as detecções e use
+  `image_sequence` junto com `header.frame_id` para identificar o frame.
+  O detector copia o header inteiro, inclusive os nanossegundos, e a
+  sequência mesmo quando a detecção tem zero pessoas. O `frame_id` numérico
+  legado continua levando a sequência quando cabe num `int64`.
+- O metadado AMQP `timestamp_source` preserva a origem indicada por
+  `Image.timestamp_source`. Os valores são câmera (1), recebimento pelo
+  gateway (2) e origem não especificada (0).
+- O envelope AMQP leva o `created_at` do detector, em milissegundos Unix
+  no transporte, registrado após a inferência e antes de empacotar a detecção.
+
+## Validação de embeddings
+
+Com o broker e o detector em execução, valide a primeira detecção com pessoas.
+O comando retorna sucesso quando todos os vetores têm a dimensão esperada e
+norma L2 unitária. Para outro modelo ReID, ajuste `--dimension`.
+Use `--require-camera-timestamp` quando o produtor disponibilizar o
+horário da câmera. A opção exige um `header.stamp` presente e o metadado
+AMQP `timestamp_source` igual a `TIMESTAMP_SOURCE_CAMERA`.
+
+```bash
+python tools/check_embeddings.py --camera 1 --dimension 512 --timeout 30
+```

@@ -62,9 +62,13 @@ spec:
         - name: CUDA_DISABLE_CONTROL
           value: 'true'
         - name: MODEL_WARMUP_RUNS
-          value: '0'
+          value: '1'
         - name: REID_ENABLED
           value: '1'
+        - name: REID_MODEL_FORMAT
+          value: engine
+        - name: REID_ENGINE_PRECISION
+          value: fp16
         - name: REID_MODEL_NAME
           value: osnet_ain_x1_0
         - name: REID_BATCH_SIZE
@@ -88,7 +92,9 @@ spec:
           value: /tmp/detector.live
         - name: READINESS_PATH
           value: /tmp/detector.ready
-        image: 10.10.50.125:5000/is-person-detector:2.1.2-osnet-embedding
+        - name: LAST_FRAME_PATH
+          value: /tmp/detector.last-frame
+        image: 10.10.50.125:5000/is-person-detector:2.3.1-odin
         imagePullPolicy: Always
         livenessProbe:
           exec:
@@ -107,8 +113,9 @@ spec:
             command:
             - /bin/sh
             - -c
-            - test -f /tmp/detector.ready && test $(( $(date +%s) - $(stat -c %Y /tmp/detector.ready)
-              )) -lt 10
+            - >-
+              test -f "$READINESS_PATH" &&
+              test $(( $(date +%s) - $(stat -c %Y "$READINESS_PATH") )) -lt 10
           failureThreshold: 2
           periodSeconds: 5
           successThreshold: 1
@@ -174,6 +181,12 @@ spec:
             configMapKeyRef:
               key: MODEL_URL
               name: is-person-detector-config
+        - name: MODEL_SHA256
+          valueFrom:
+            configMapKeyRef:
+              key: MODEL_SHA256
+              name: is-person-detector-config
+              optional: true
         - name: MODELS_DIR
           value: /app/models
         - name: ENGINE_PRECISION
@@ -182,11 +195,17 @@ spec:
           value: 'true'
         - name: REID_ENABLED
           value: '1'
+        - name: REID_MODEL_FORMAT
+          value: engine
+        - name: REID_ENGINE_PRECISION
+          value: fp16
         - name: REID_MODEL_NAME
           value: osnet_ain_x1_0
+        - name: REID_BATCH_SIZE
+          value: '16'
         - name: TORCH_HOME
           value: /app/models/torch
-        image: 10.10.50.125:5000/is-person-detector:2.1.2-osnet-embedding
+        image: 10.10.50.125:5000/is-person-detector:2.3.1-odin
         imagePullPolicy: Always
         name: prepare-model
         resources:
@@ -210,6 +229,7 @@ spec:
           name: models
       nodeSelector:
         gpu: 'on'
+        kubernetes.io/hostname: odin
       restartPolicy: Always
       schedulerName: hami-scheduler
       securityContext:

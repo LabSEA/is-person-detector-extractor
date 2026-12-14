@@ -3,8 +3,10 @@ x-detector-environment: &detector-environment
   MODEL_VERSION: yolo26x-pose
   # Formatos aceitos: engine (TensorRT) ou pt (PyTorch).
   MODEL_FORMAT: engine
+  REID_MODEL_FORMAT: pt
   ENGINE_PRECISION: fp16
   MODEL_URL: https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26x-pose.pt
+  MODEL_SHA256: "08ed9e01d22a6f248b04f2f9992016aca9a32250b9ab57057d886a09d026700d"
   MODELS_DIR: /app/models
   BROKER_URI: amqp://guest:guest@10.10.50.148:30000
   ZIPKIN_HOST: http://10.10.50.148:30200

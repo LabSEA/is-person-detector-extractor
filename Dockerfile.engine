@@ -1,6 +1,5 @@
 # To build the Docker image, run:
-# docker build -t 10.10.50.125:5000/is-person-detector:2.1.2-osnet-embedding .
-# docker push 10.10.50.125:5000/is-person-detector:2.1.2-osnet-embedding
+# docker buildx build --platform linux/amd64 -f Dockerfile.engine -t is-person-detector:engine .
 # Imagem usada para baixar o .pt e, quando selecionado, exportar/verificar o
 # TensorRT engine no PVC.
 # O target do produto Kubernetes é x86_64; em hosts ARM, use buildx com
@@ -20,10 +19,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 COPY requirements-engine.txt ./requirements.txt
+COPY requirements-transport.txt ./
 
-RUN sed '/^torchreid==/d' requirements.txt > /tmp/requirements-base.txt && \
+RUN sed '/^torchreid==/d' requirements.txt > requirements-base.txt && \
     python -m pip install --break-system-packages --no-cache-dir \
-    --only-binary=:all: -r /tmp/requirements-base.txt && \
+        --only-binary=:all: -r requirements-base.txt && \
     python -m pip install --break-system-packages --no-cache-dir --no-deps \
     torchreid==0.2.5 && \
     python -m pip install --break-system-packages --no-cache-dir --no-deps \
@@ -37,9 +37,6 @@ RUN groupadd --gid 10001 appuser && \
     useradd --uid 10001 --gid 10001 --create-home \
     --home-dir /home/appuser --shell /usr/sbin/nologin appuser && \
     mkdir -p /app/models && chown -R 10001:10001 /app /home/appuser
-
-COPY tools/ /tmp/tools/
-RUN python /tmp/tools/generate_patched_is_msgs.py /app/is_msgs
 
 COPY --chown=10001:10001 src/ /app/
 USER 10001:10001
