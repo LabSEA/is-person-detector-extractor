@@ -43,6 +43,8 @@ spec:
   serviceName: is-person-detector
   # Um pod por câmera: cada réplica recebe uma câmera pelo ordinal do StatefulSet.
   replicas: 9
+  ordinals:
+    start: 0
   podManagementPolicy: OrderedReady
   selector:
     matchLabels:
@@ -74,7 +76,7 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: prepare-model
-          image: 10.10.50.125:5000/is-person-detector:2.3.1-odin
+          image: 10.10.50.125:5000/is-person-detector:2.3.1-odin-20261214T001141Z-3be6fb1@sha256:99f575ecad2e196eba6857533b6671500e8d0fd312daaf3d16905a0ebc94f77f
           imagePullPolicy: Always
           command: ["/bin/sh", "-ec"]
           args:
@@ -139,7 +141,7 @@ spec:
 
       containers:
         - name: detector
-          image: 10.10.50.125:5000/is-person-detector:2.3.1-odin
+          image: 10.10.50.125:5000/is-person-detector:2.3.1-odin-20261214T001141Z-3be6fb1@sha256:99f575ecad2e196eba6857533b6671500e8d0fd312daaf3d16905a0ebc94f77f
           imagePullPolicy: Always
           command: ["/bin/sh", "-ec"]
           args:

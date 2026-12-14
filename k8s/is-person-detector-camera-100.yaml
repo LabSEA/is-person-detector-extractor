@@ -94,7 +94,7 @@ spec:
           value: /tmp/detector.ready
         - name: LAST_FRAME_PATH
           value: /tmp/detector.last-frame
-        image: 10.10.50.125:5000/is-person-detector:2.3.1-odin
+        image: 10.10.50.125:5000/is-person-detector:2.3.1-odin-20261214T001141Z-3be6fb1@sha256:99f575ecad2e196eba6857533b6671500e8d0fd312daaf3d16905a0ebc94f77f
         imagePullPolicy: Always
         livenessProbe:
           exec:
@@ -205,7 +205,7 @@ spec:
           value: '16'
         - name: TORCH_HOME
           value: /app/models/torch
-        image: 10.10.50.125:5000/is-person-detector:2.3.1-odin
+        image: 10.10.50.125:5000/is-person-detector:2.3.1-odin-20261214T001141Z-3be6fb1@sha256:99f575ecad2e196eba6857533b6671500e8d0fd312daaf3d16905a0ebc94f77f
         imagePullPolicy: Always
         name: prepare-model
         resources:

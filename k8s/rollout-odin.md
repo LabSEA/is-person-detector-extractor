@@ -30,11 +30,13 @@ k get statefulset is-person-detector
 k rollout history statefulset/is-person-detector
 
 baseline_replicas="$(k get statefulset is-person-detector -o jsonpath='{.spec.replicas}')"
+baseline_start="$(k get statefulset is-person-detector -o jsonpath='{.spec.ordinals.start}')"
 baseline_controller_revision="$(k get statefulset is-person-detector -o jsonpath='{.status.currentRevision}')"
 baseline_revision="$(k get controllerrevision "$baseline_controller_revision" -o jsonpath='{.revision}')"
 k get statefulset is-person-detector -o yaml > "$rollout_dir/baseline-statefulset.yaml"
 k get configmap is-person-detector-config -o yaml > "$rollout_dir/baseline-configmap.yaml"
 printf '%s\n' "$baseline_replicas" > "$rollout_dir/baseline-replicas"
+printf '%s\n' "${baseline_start:-0}" > "$rollout_dir/baseline-ordinal"
 printf '%s\n' "$baseline_revision" > "$rollout_dir/baseline-revision"
 ```
 
@@ -71,7 +73,9 @@ digest. A mesma imagem serve ao init container e ao detector.
 
 O ordinal `0` corresponde à câmera `1` no ConfigMap atual. Confirme que essa
 câmera está publicando frames e mantenha a visualização desabilitada durante
-o canário, como no manifesto multicâmera.
+o canário, como no manifesto multicâmera. O manifesto declara
+`spec.ordinals.start: 0` para que o mapeamento funcione em clusters com
+um ordinal inicial diferente de uma implantação anterior.
 
 ```bash
 cp k8s/is-person-detector-multicamera.yaml "$rollout_dir/"
@@ -164,14 +168,16 @@ sua réplica como um canário próprio.
 
 ## 5. Reversão
 
-Se a candidata falhar, recupere a revisão e o número de réplicas anotados
-na etapa 1. Na conferência inicial, o valor de réplicas era zero.
+Se a candidata falhar, recupere a revisão, o ordinal inicial e o número
+de réplicas anotados na etapa 1. Na conferência inicial havia zero réplicas.
 
 ```bash
 baseline_replicas="$(cat "$rollout_dir/baseline-replicas")"
+baseline_start="$(cat "$rollout_dir/baseline-ordinal")"
 baseline_revision="$(cat "$rollout_dir/baseline-revision")"
 k rollout undo statefulset/is-person-detector --to-revision="$baseline_revision"
-k scale statefulset/is-person-detector --replicas="$baseline_replicas"
+k patch statefulset is-person-detector --type=merge --patch \
+  "$(printf '{"spec":{"ordinals":{"start":%s},"replicas":%s}}' "$baseline_start" "$baseline_replicas")"
 k rollout status statefulset/is-person-detector --timeout=15m
 k get pods -l app=is-person-detector -o wide
 ```
